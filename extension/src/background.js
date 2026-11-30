@@ -29,6 +29,20 @@ let syncFailures = 0;
 let lastSyncAttempt = 0;
 let unsubscribeSettings = null;
 let flushQueue = Promise.resolve();
+let syncQueue = Promise.resolve();
+let bufferLock = Promise.resolve();
+
+// Serialize every read-modify-write of the pending-events buffer. Without this,
+// a sync that snapshots the buffer can overwrite events that were appended
+// while its network commit was in flight (silent data loss).
+function withBufferLock(fn) {
+  const run = bufferLock.then(fn, fn);
+  bufferLock = run.then(
+    () => {},
+    () => {}
+  );
+  return run;
+}
 
 /* ---------------- storage helpers ---------------- */
 
@@ -172,29 +186,31 @@ async function _flushSegment() {
   const focus = await getFocus();
   s.focus = Boolean(focus.active && !isFocusBlocked(s.domain, focus));
   const ev = buildEvent(s);
-  const buffer = await getBuffer();
+  await withBufferLock(async () => {
+    const buffer = await getBuffer();
 
-  const last = buffer[buffer.length - 1];
-  const sameSite =
-    last &&
-    last.domain === ev.domain &&
-    last.eventType === ev.eventType &&
-    last.category === ev.category &&
-    last.tabId === ev.tabId &&
-    last.userId === ev.userId &&
-    last.endTs &&
-    ev.ts >= last.ts &&
-    ev.ts - last.endTs <= MERGE_GAP_MS;
+    const last = buffer[buffer.length - 1];
+    const sameSite =
+      last &&
+      last.domain === ev.domain &&
+      last.eventType === ev.eventType &&
+      last.category === ev.category &&
+      last.tabId === ev.tabId &&
+      last.userId === ev.userId &&
+      last.endTs &&
+      ev.ts >= last.ts &&
+      ev.ts - last.endTs <= MERGE_GAP_MS;
 
-  if (sameSite) {
-    last.endTs = ev.endTs;
-    last.durationSeconds = Math.max(0, Math.round((ev.endTs - last.ts) / 1000));
-    last.title = ev.title || last.title;
-    last.path = ev.path || last.path;
-  } else {
-    buffer.push(ev);
-  }
-  await safeSetBuffer(buffer);
+    if (sameSite) {
+      last.endTs = ev.endTs;
+      last.durationSeconds = Math.max(0, Math.round((ev.endTs - last.ts) / 1000));
+      last.title = ev.title || last.title;
+      last.path = ev.path || last.path;
+    } else {
+      buffer.push(ev);
+    }
+    await safeSetBuffer(buffer);
+  });
   await chrome.storage.local.set({ lastEventTs: now });
 }
 
@@ -343,9 +359,11 @@ async function handleTypingBurst(tabId, count) {
 }
 
 async function recordPomodoro(minutes, cycles) {
+  if (!currentUser) return;
   const now = Date.now();
   const session = {
     eventId: makeEventId(),
+    userId: currentUser.uid,
     domain: 'pomodoro',
     path: '/pomodoro',
     title: `Pomodoro ×${cycles}`,
@@ -358,15 +376,24 @@ async function recordPomodoro(minutes, cycles) {
     focus: true,
   };
   const ev = buildEvent(session);
-  const buffer = await getBuffer();
-  buffer.push(ev);
-  await safeSetBuffer(buffer);
+  await withBufferLock(async () => {
+    const buffer = await getBuffer();
+    buffer.push(ev);
+    await safeSetBuffer(buffer);
+  });
   await syncBuffer();
 }
 
 /* ---------------- firestore sync ---------------- */
 
-async function syncBuffer() {
+function syncBuffer() {
+  syncQueue = syncQueue.then(() => _syncBuffer()).catch((err) => {
+    console.warn('LifeLensIQ sync failed', err);
+  });
+  return syncQueue;
+}
+
+async function _syncBuffer() {
   if (!currentUser || !db) return;
   const bufferAll = await getBuffer();
   if (!bufferAll.length) {
@@ -383,11 +410,17 @@ async function syncBuffer() {
   if (Date.now() - lastSyncAttempt < backoffMs) return;
   lastSyncAttempt = Date.now();
 
+  const uid = currentUser.uid;
+
   // Never write events captured under another account (account switched
   // locally) to the current user's Firestore path — drop them.
-  let buffer = bufferAll.filter((e) => !e.userId || e.userId === currentUser.uid);
+  let buffer = bufferAll.filter((e) => !e.userId || e.userId === uid);
   if (buffer.length !== bufferAll.length) {
-    await safeSetBuffer(buffer);
+    await withBufferLock(async () => {
+      const fresh = await getBuffer();
+      const kept = fresh.filter((e) => !e.userId || e.userId === uid);
+      await safeSetBuffer(kept);
+    });
     broadcastSyncStatus(buffer.length);
   }
 
@@ -400,7 +433,7 @@ async function syncBuffer() {
   for (const chunk of chunks) {
     const batch = writeBatch(db);
     for (const ev of chunk) {
-      batch.set(doc(db, 'users', currentUser.uid, 'events', ev.id), ev);
+      batch.set(doc(db, 'users', uid, 'events', ev.id), ev);
     }
     try {
       await batch.commit();
@@ -418,12 +451,18 @@ async function syncBuffer() {
   }
 
   if (committedIds.length) {
-    const remaining = buffer.filter((e) => !committedIds.includes(e.id));
-    await safeSetBuffer(remaining);
+    let remainingCount = 0;
+    await withBufferLock(async () => {
+      // Re-read: events may have been appended while the commit was in flight.
+      const fresh = await getBuffer();
+      const remaining = fresh.filter((e) => !committedIds.includes(e.id));
+      remainingCount = remaining.length;
+      await safeSetBuffer(remaining);
+    });
     syncFailures = 0;
     lastSyncAttempt = 0;
     await setLastSyncTs();
-    broadcastSyncStatus(remaining.length); // Send actual pending count
+    broadcastSyncStatus(remainingCount); // Send actual pending count
   }
 }
 

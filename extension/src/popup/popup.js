@@ -168,8 +168,8 @@ async function refresh() {
   if (el('pending-sync')) el('pending-sync').textContent = state ? `${s.pending}${!s.online ? ' (offline)' : ''}` : '— (reload extension)';
   if (el('last-sync')) el('last-sync').textContent = state ? fmtAgo(s.lastSyncTs) : '—';
   renderCategories(byCat);
-  if (currentTab === 'timeline') renderTimeline();
-  if (currentTab === 'trends') renderTrends();
+  if (currentTab === 'timeline') renderTimeline(cachedEvents || []);
+  if (currentTab === 'trends') await loadTrends();
   if (currentTab === 'heatmap') renderHeatmap();
 }
 
@@ -326,7 +326,8 @@ async function loadTrends() {
   filtered.forEach(ev => { const c=ev.category||'Other'; byCat[c]=(byCat[c]||0)+(ev.durationSeconds||0); total+=(ev.durationSeconds||0); });
   const pie = el('trends-pie-container'); if (pie) {
     const entries = Object.entries(byCat).sort((a,b)=>b[1]-a[1]).slice(0,5);
-    pie.innerHTML = entries.map(([k,v])=>`<div class="cat-row"><span class="cat-name"><i style="background:${categoryColor(k)}"></i>${k}</span><span class="cat-bar"><span style="width:${Math.round((v/total)*100)}%;background:${categoryColor(k)}"></span></span><span class="cat-pct">${Math.round((v/total)*100)}%</span></div>`).join('') || '<p class="muted">No data</p>';
+    const pctOf = v => Math.round((v/(total||1))*100);
+    pie.innerHTML = entries.map(([k,v])=>`<div class="cat-row"><span class="cat-name"><i style="background:${categoryColor(k)}"></i>${k}</span><span class="cat-bar"><span style="width:${pctOf(v)}%;background:${categoryColor(k)}"></span></span><span class="cat-pct">${pctOf(v)}%</span></div>`).join('') || '<p class="muted">No data</p>';
   }
   const domains = {}; filtered.forEach(ev=>{ const d=ev.domain||'unknown'; domains[d]=(domains[d]||0)+(ev.durationSeconds||0); });
   const top = Object.entries(domains).sort((a,b)=>b[1]-a[1]).slice(0,5);
