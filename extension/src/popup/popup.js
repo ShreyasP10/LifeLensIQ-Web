@@ -23,6 +23,11 @@ let currentTab = 'overview';
 const authTabMode = new URLSearchParams(location.search).get('auth') === 'google';
 
 const el = (id) => document.getElementById(id);
+// Escape untrusted text (tab titles/domains, other users' names) before it is
+// interpolated into innerHTML — MV3 CSP blocks inline scripts, but HTML/CSS
+// injection can still spoof UI or exfiltrate via remote resource loads.
+const esc = (v) =>
+  String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 function show(view) {
   el('auth-view')?.classList.toggle('hidden', view !== 'auth');
@@ -113,7 +118,7 @@ function renderCategories(byCat) {
     const pct = Math.round((sec / total) * 100);
     const row = document.createElement('div');
     row.className = 'cat-row';
-    row.innerHTML = `<span class="cat-name"><i style="background:${categoryColor(name)}"></i>${name}</span><span class="cat-bar"><span style="width:${pct}%;background:${categoryColor(name)}"></span></span><span class="cat-pct">${pct}%</span>`;
+    row.innerHTML = `<span class="cat-name"><i style="background:${categoryColor(name)}"></i>${esc(name)}</span><span class="cat-bar"><span style="width:${pct}%;background:${categoryColor(name)}"></span></span><span class="cat-pct">${pct}%</span>`;
     box.appendChild(row);
   }
 }
@@ -306,7 +311,7 @@ function renderTimeline(evs) {
   list.innerHTML = '';
   filtered.slice(0,50).forEach(ev => {
     const div = document.createElement('div'); div.className='event-item';
-    div.innerHTML = `<div class="bar" style="background:${categoryColor(ev.category)}"></div><div class="meta"><div class="domain">${ev.domain||'unknown'} <span class="tag">${ev.category||'Other'}</span></div><div class="path">${formatTime(ev.ts)} → ${formatTime(ev.endTs||ev.ts)} · ${ev.title||ev.path||''}</div></div><div class="dur">${formatDuration(ev.durationSeconds)} <button class="mini danger del-btn" data-id="${ev.eventId||ev.id}">Delete</button></div>`;
+    div.innerHTML = `<div class="bar" style="background:${categoryColor(ev.category)}"></div><div class="meta"><div class="domain">${esc(ev.domain||'unknown')} <span class="tag">${esc(ev.category||'Other')}</span></div><div class="path">${formatTime(ev.ts)} → ${formatTime(ev.endTs||ev.ts)} · ${esc(ev.title||ev.path||'')}</div></div><div class="dur">${formatDuration(ev.durationSeconds)} <button class="mini danger del-btn" data-id="${esc(ev.eventId||ev.id)}">Delete</button></div>`;
     const del = div.querySelector('.del-btn'); del.addEventListener('click', async () => {
       if (!confirm('Delete this entry?')) return;
       try { const fb=getFirebase(); await deleteDoc(doc(fb.db,'users',fb.auth.currentUser.uid,'events', ev.eventId||ev.id)); div.remove(); } catch(e){ alert(e.message); }
@@ -327,11 +332,11 @@ async function loadTrends() {
   const pie = el('trends-pie-container'); if (pie) {
     const entries = Object.entries(byCat).sort((a,b)=>b[1]-a[1]).slice(0,5);
     const pctOf = v => Math.round((v/(total||1))*100);
-    pie.innerHTML = entries.map(([k,v])=>`<div class="cat-row"><span class="cat-name"><i style="background:${categoryColor(k)}"></i>${k}</span><span class="cat-bar"><span style="width:${pctOf(v)}%;background:${categoryColor(k)}"></span></span><span class="cat-pct">${pctOf(v)}%</span></div>`).join('') || '<p class="muted">No data</p>';
+    pie.innerHTML = entries.map(([k,v])=>`<div class="cat-row"><span class="cat-name"><i style="background:${categoryColor(k)}"></i>${esc(k)}</span><span class="cat-bar"><span style="width:${pctOf(v)}%;background:${categoryColor(k)}"></span></span><span class="cat-pct">${pctOf(v)}%</span></div>`).join('') || '<p class="muted">No data</p>';
   }
   const domains = {}; filtered.forEach(ev=>{ const d=ev.domain||'unknown'; domains[d]=(domains[d]||0)+(ev.durationSeconds||0); });
   const top = Object.entries(domains).sort((a,b)=>b[1]-a[1]).slice(0,5);
-  const ul = el('trends-domains'); if (ul) ul.innerHTML = top.map(([d,s])=>`<li style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px dashed var(--border)"><span>${d}</span><strong>${formatDuration(s)}</strong></li>`).join('') || '<li class="muted">No data</li>';
+  const ul = el('trends-domains'); if (ul) ul.innerHTML = top.map(([d,s])=>`<li style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px dashed var(--border)"><span>${esc(d)}</span><strong>${formatDuration(s)}</strong></li>`).join('') || '<li class="muted">No data</li>';
   // simple bar for daily
   const canvas = el('trends-chart'); if (canvas) {
     const ctx = canvas.getContext('2d'); ctx.clearRect(0,0,canvas.width,canvas.height);
@@ -383,7 +388,7 @@ async function loadSettingsTab() {
       const sel = el('override-category'); if (sel && sel.options.length===0) CATEGORY_KEYS.forEach(c=>{const o=document.createElement('option');o.value=c;o.textContent=c;sel.appendChild(o);});
       Object.entries(overrides).forEach(([d,c])=>{
         const li=document.createElement('li'); li.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px dashed var(--border)';
-        li.innerHTML=`<span><strong>${d}</strong> → <span class="tag">${c}</span></span><button class="mini danger">remove</button>`;
+        li.innerHTML=`<span><strong>${esc(d)}</strong> → <span class="tag">${esc(c)}</span></span><button class="mini danger">remove</button>`;
         li.querySelector('button').addEventListener('click', async ()=>{
           const next={...overrides}; delete next[d];
           await setDoc(ref,{domainCategories:next, updatedAt:Date.now()},{merge:true});
@@ -437,7 +442,7 @@ async function loadManualTab() {
     const list = el('manual-list'); if(!list) return; list.innerHTML='';
     snap.docs.map(d=>d.data()).filter(ev=>ev.path==='/manual').slice(0,5).forEach(ev=>{
       const li=document.createElement('li'); li.style.cssText='padding:6px 0;border-bottom:1px dashed var(--border);display:flex;justify-content:space-between;';
-      li.innerHTML=`<span>${ev.domain} · ${formatDuration(ev.durationSeconds)} · ${new Date(ev.ts).toLocaleDateString()}</span><span class="tag">${ev.category}</span>`;
+      li.innerHTML=`<span>${esc(ev.domain)} · ${formatDuration(ev.durationSeconds)} · ${new Date(ev.ts).toLocaleDateString()}</span><span class="tag">${esc(ev.category)}</span>`;
       list.appendChild(li);
     });
     if(!list.children.length) list.innerHTML='<li class="muted">No manual entries</li>';
@@ -494,9 +499,9 @@ async function loadLeaderboard() {
   const cutoff = Date.now() - period*86400000;
   try{
     const snap = await getDocs(collection(fb.db,'leaderboard'));
-    const rows = snap.docs.map(d=>d.data()).filter(r=> (r.updatedAt||0) >= cutoff).sort((a,b)=>(b.score||0)-(a.score||0)).slice(0,10);
+    const rows = snap.docs.map(d=>d.data()).filter(r=> (r.lastUpdated||r.updatedAt||0) >= cutoff).sort((a,b)=>(b.score||0)-(a.score||0)).slice(0,10);
     if (!rows.length) list.innerHTML='<li class="muted">No leaderboard data</li>';
-    else list.innerHTML = rows.map((r,i)=>`<li style="display:flex;justify-content:space-between;padding:6px 0;"><span>#${i+1} ${r.displayName||r.email||r.uid.slice(0,6)}</span><strong>${r.score||0}</strong></li>`).join('');
+    else list.innerHTML = rows.map((r,i)=>`<li style="display:flex;justify-content:space-between;padding:6px 0;"><span>#${i+1} ${esc(r.displayName||r.email||(r.uid||'').slice(0,6))}</span><strong>${Number(r.score)||0}</strong></li>`).join('');
   } catch { list.innerHTML='<li class="muted">Failed to load</li>'; }
 }
 

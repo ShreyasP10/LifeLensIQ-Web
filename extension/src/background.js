@@ -31,6 +31,7 @@ let unsubscribeSettings = null;
 let flushQueue = Promise.resolve();
 let syncQueue = Promise.resolve();
 let bufferLock = Promise.resolve();
+let sessionLock = Promise.resolve();
 
 // Serialize every read-modify-write of the pending-events buffer. Without this,
 // a sync that snapshots the buffer can overwrite events that were appended
@@ -38,6 +39,18 @@ let bufferLock = Promise.resolve();
 function withBufferLock(fn) {
   const run = bufferLock.then(fn, fn);
   bufferLock = run.then(
+    () => {},
+    () => {}
+  );
+  return run;
+}
+
+// Same idea for the live session: flushing (read+clear) must not interleave
+// with title/shorts/typing updates, or a flushed session gets resurrected and
+// the same wall-clock time is counted twice.
+function withSessionLock(fn) {
+  const run = sessionLock.then(fn, fn);
+  sessionLock = run.then(
     () => {},
     () => {}
   );
@@ -160,12 +173,15 @@ async function flushSegment() {
 }
 
 async function _flushSegment() {
-  const s = await getSession();
+  let s = null;
+  await withSessionLock(async () => {
+    s = await getSession();
+    if (s) await clearSession();
+  });
   if (!s) return;
   const now = Date.now();
   const endTs = Math.min(now, (s.lastTs || s.startTs) + 120000);
   const durationMs = endTs - s.startTs;
-  await clearSession();
   if (durationMs < MIN_SEGMENT_MS) return;
   s.lastTs = endTs;
   // Use YouTube title classifier for YouTube URLs to properly categorize tutorials/lectures
@@ -228,7 +244,7 @@ async function startSegmentForTab(tabId) {
     return null;
   }
   const s = openSegment(tab);
-  await setSession(s);
+  await withSessionLock(() => setSession(s));
   return s;
 }
 
@@ -316,7 +332,21 @@ async function tick() {
               if (s) {
                 s.title = tab.title || s.title;
                 s.lastTs = Date.now();
-                await setSession(s);
+                await withSessionLock(async () => {
+                  const cur = await getSession();
+                  // Session was flushed/replaced while we were working — don't resurrect it.
+                  if (!cur || cur.eventId !== s.eventId) return;
+                  cur.title = s.title || cur.title;
+                  cur.lastTs = s.lastTs;
+                  cur.eventType = s.eventType;
+                  cur.category = s.category;
+                  cur.shorts = {
+                    ...cur.shorts,
+                    ...s.shorts,
+                    views: Math.max(cur.shorts?.views || 0, s.shorts?.views || 0),
+                  };
+                  await setSession(cur);
+                });
               }
             }
           }
@@ -334,28 +364,32 @@ async function tick() {
 async function handleShortView(tabId, url) {
   if (await getPaused()) return;
   if (!(await browserFocused())) return;
-  const s = await getSession();
-  if (!s || s.tabId !== tabId) return;
-  if (s.shorts.lastUrl === url) return;
-  s.shorts.lastUrl = url;
-  s.shorts.views += 1;
-  s.eventType = 'short_video';
-  s.category = CATEGORIES.SHORT_VIDEO;
-  s.lastTs = Date.now();
-  await setSession(s);
+  await withSessionLock(async () => {
+    const s = await getSession();
+    if (!s || s.tabId !== tabId) return;
+    if (s.shorts.lastUrl === url) return;
+    s.shorts.lastUrl = url;
+    s.shorts.views += 1;
+    s.eventType = 'short_video';
+    s.category = CATEGORIES.SHORT_VIDEO;
+    s.lastTs = Date.now();
+    await setSession(s);
+  });
 }
 
 async function handleTypingBurst(tabId, count) {
   if (await getPaused()) return;
   if (!(await browserFocused())) return;
-  const s = await getSession();
-  if (!s || s.tabId !== tabId) return;
-  s.typingBursts += count;
-  if (WRITING_DOMAINS.includes(s.domain)) {
-    s.eventType = 'writing_session';
-  }
-  s.lastTs = Date.now();
-  await setSession(s);
+  await withSessionLock(async () => {
+    const s = await getSession();
+    if (!s || s.tabId !== tabId) return;
+    s.typingBursts += count;
+    if (WRITING_DOMAINS.includes(s.domain)) {
+      s.eventType = 'writing_session';
+    }
+    s.lastTs = Date.now();
+    await setSession(s);
+  });
 }
 
 async function recordPomodoro(minutes, cycles) {
@@ -440,8 +474,15 @@ async function _syncBuffer() {
       committedIds.push(...chunk.map((e) => e.id));
     } catch (err) {
       if (err.code === 'resource-exhausted') {
-        // Quota exceeded: wait longer and retry on next tick
+        // Quota exceeded: prune the chunks that did commit so they are not
+        // re-sent, then retry the rest on a later tick.
         syncFailures = 0; // Don't count quota errors as failures
+        if (committedIds.length) {
+          await withBufferLock(async () => {
+            const fresh = await getBuffer();
+            await safeSetBuffer(fresh.filter((e) => !committedIds.includes(e.id)));
+          });
+        }
         return; // Will retry on next tick
       }
       syncFailures += 1;
@@ -573,10 +614,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url || changeInfo.status === 'loading') {
     onTabChanged(tabId);
   } else if (changeInfo.title && tab) {
-    getSession().then((s) => {
+    withSessionLock(async () => {
+      const s = await getSession();
       if (s && s.tabId === tabId) {
         s.title = tab.title || s.title;
-        setSession(s);
+        await setSession(s);
       }
     });
   }
@@ -729,7 +771,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (s2) {
             // Force category to the classified one
             s2.category = category;
-            await setSession(s2);
+            await withSessionLock(async () => {
+              const cur = await getSession();
+              if (cur && cur.eventId === s2.eventId) await setSession(s2);
+            });
           }
         }
       }

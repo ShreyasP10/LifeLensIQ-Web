@@ -8,13 +8,15 @@ let db = null;
 let auth = null;
 
 const el = (id) => document.getElementById(id);
+const esc = (v) =>
+  String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 function render(overrides) {
   const list = el('list');
   list.innerHTML = '';
   for (const [domain, category] of Object.entries(overrides)) {
     const li = document.createElement('li');
-    li.innerHTML = `<span><strong>${domain}</strong> → <span class="tag">${category}</span></span>`;
+    li.innerHTML = `<span><strong>${esc(domain)}</strong> → <span class="tag">${esc(category)}</span></span>`;
     const del = document.createElement('button');
     del.textContent = 'remove';
     del.addEventListener('click', () => {
