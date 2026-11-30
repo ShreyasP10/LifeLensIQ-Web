@@ -745,7 +745,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const tabId = msg.tabId || sender.tab?.id;
       const title = msg.title;
       const url = msg.url;
-      if (!tabId || !title) return;
+      if (!tabId || !title) {
+        sendResponse({ ok: false, category: null });
+        return;
+      }
       // A background browser auto-playing YouTube must not create sessions.
       if (!(await browserFocused())) {
         sendResponse({ ok: true, category: null });
@@ -754,11 +757,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       // Ignore Shorts
       if (url.includes('/shorts/') || url.includes('/shorts?') || url.includes('/reel/') || url.includes('/reels/')) {
+        sendResponse({ ok: true, category: null });
         return;
       }
 
       const category = classifyYouTubeTitle(title);
-      if (!category) return;
+      if (!category) {
+        sendResponse({ ok: true, category: null });
+        return;
+      }
 
       // Get current session for this tab
       const s = await getSession();

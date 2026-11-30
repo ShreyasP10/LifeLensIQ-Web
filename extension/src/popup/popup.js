@@ -341,7 +341,8 @@ async function loadTrends() {
   const canvas = el('trends-chart'); if (canvas) {
     const ctx = canvas.getContext('2d'); ctx.clearRect(0,0,canvas.width,canvas.height);
     const days = {}; filtered.forEach(ev=>{ const key=localDayKey(ev.ts); days[key]=(days[key]||0)+(ev.durationSeconds||0); });
-    const vals = Object.values(days); const max = Math.max(...vals,1);
+    const ordered = Object.entries(days).sort((a,b)=>a[0].localeCompare(b[0]));
+    const vals = ordered.map(([,v])=>v); const max = Math.max(...vals,1);
     ctx.fillStyle = '#22d3ee'; const barW = canvas.width / Math.max(vals.length,1);
     vals.forEach((v,i)=>{ const h=(v/max)*160; ctx.fillRect(i*barW+2, 200-h, barW-4, h); });
   }
@@ -353,7 +354,7 @@ async function renderHeatmap() {
   const container = el('heatmap-container'); if (!container) return;
   const days = parseInt(el('heatmap-days')?.value||'90');
   const evs = await fetchEvents(2000);
-  const map = {}; evs.forEach(ev=>{ const k=localDayKey(ev.ts); map[k]=(map[k]||0)+(ev.durationSeconds||0); });
+  const map = {}; evs.forEach(ev=>{ const k=localDayKey(startOf3amDay(new Date(ev.ts)).getTime()); map[k]=(map[k]||0)+(ev.durationSeconds||0); });
   const today = startOf3amDay(new Date());
   let html = '<div class="heat-grid" style="display:grid;grid-template-columns:repeat(7,14px);gap:3px;">';
   const weekdays = ['S','M','T','W','T','F','S'];

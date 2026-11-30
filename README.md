@@ -22,10 +22,10 @@
 ## System at a Glance
 
 - **Extension** passively tracks active tabs, time per domain, idle gaps, YouTube Shorts / Instagram / Facebook Reels, PDF viewing, and writing sessions (keyboard heuristics on Docs/Office). Buffers offline in `chrome.storage.local`, batch-syncs to Firestore.
-- **Dashboard** (Firebase Hosting) provides login (email/password + Google), colour-coded timelines, category stats, a productivity score, opt-in leaderboard, college timetable import (from the agent's `fetch_timetable.py` output), and **CSV/JSON export** for ML training.
+- **Dashboard** (Vercel) provides login (email/password + Google), colour-coded timelines, category stats, a productivity score, opt-in leaderboard, college timetable import (from the agent's `fetch_timetable.py` output), and **CSV/JSON export** for ML training.
 - **All data** lives in `users/{uid}/…` in **your own** Firebase project, isolated by Firestore security rules.
 
-## Features (v0.4)
+## Features (v0.6.9)
 
 **Dashboard**
 - Overview with a **Today / 7 days / 30 days** range switcher: score ring, stacked daily bar chart (productive vs neutral vs distracting), category pie, trend badges (score + active time vs the previous period), a **focus streak** counter, an **AI-ready insights panel** (top-site trend vs previous period, most/least productive weekday, peak hour, late-night usage, distracting-time share) and a **GitHub-style productivity heatmap** (26 weeks, weighted by category).
@@ -51,7 +51,7 @@
 4. Pin the **LifeLensIQ Tracker** icon to your toolbar.
 
 ### 2. Open the Dashboard
-Go to **https://lifelensiq-dashboard.web.app** (or your deployed URL) — no install needed.
+Go to **https://life-lens-iq-web.vercel.app** (or your deployed URL) — no install needed.
 
 ### 3. Create an Account
 - Click **Sign up** on the dashboard.
@@ -118,12 +118,8 @@ npm run build      # bundles into extension/dist/
 ```
 Then: `chrome://extensions` → enable **Developer mode** → **Load unpacked** → select `extension/dist`.
 
-### 6. Deploy Dashboard to Firebase Hosting
-```bash
-cd dashboard
-npx firebase deploy --only hosting
-```
-Gives you a live URL like `https://lifelensiq-xxxx.web.app`.
+### 6. Deploy Dashboard
+Production runs on **Vercel** (Git integration: every push to `main` builds `dashboard/` and publishes it). A GitHub Actions workflow (`.github/workflows/dashboard.yml`) also runs tests/build and can deploy to Firebase Hosting when `FIREBASE_SERVICE_ACCOUNT` is configured — that path is optional and not the current production target.
 
 ### 7. (Optional) Import Timetable
 Run `fetch_timetable.py` to produce JSON (see `docs/09_Firestore_Schema.md §5`), then on the dashboard → **Timetable** → paste or upload.
@@ -143,8 +139,8 @@ Go to **Settings → Secrets and variables → Actions** and add:
 ### Workflows Included
 | Workflow | Trigger | What it does |
 |----------|---------|--------------|
-| `.github/workflows/dashboard.yml` | Push to `main`, PR to `main` | Install deps → `npm run test` → `npm run build` → deploy to Firebase Hosting (on `main`) |
-| `.github/workflows/extension.yml` | Push to `main`, PR to `main` | Install deps → `npm run build` → upload `dist/` as artifact; on `main`, create GitHub Release with `extension-dist.zip` |
+| `.github/workflows/dashboard.yml` | Push to `main`, PR to `main` | Install deps → `npm run test` → `npm run build` → deploy to Firebase Hosting (on `main`, optional — Vercel is the production host) |
+| `.github/workflows/extension.yml` | Push to `main`, PR to `main` | Install deps → `npm run build` → upload `dist/` as artifact; on every `main` push, create a GitHub Release (`v<run-number>`) with `extension-dist.zip` |
 
 ### First Push
 ```bash
@@ -207,4 +203,4 @@ The **ML dataset** rows add engineered features per event: `day_of_week`, `is_we
 - Requirement IDs: FR-xx, NFR-xx, DR-xx, ML-xx.
 - Priorities: **P0** (prototype must-have), **P1** (v1 production must-have), **P2** (nice to have).
 - All timestamps stored as **epoch milliseconds (UTC)** in cloud, rendered device-local in UI.
-- Version: **0.4.0** (2026-08-13).
+- Version: **0.6.9** (2026-11-30).

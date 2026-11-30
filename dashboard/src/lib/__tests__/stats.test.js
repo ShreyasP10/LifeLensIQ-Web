@@ -260,8 +260,8 @@ describe('deepFocusSessions', () => {
 
 describe('daySummary', () => {
   it('computes today study, shorts and deep sessions', () => {
-    const now = 1700000000000;
-    const base = 1700000000000 - 3600000;
+    const now = new Date(2026, 7, 11, 12).getTime();
+    const base = new Date(2026, 7, 11, 9).getTime();
     const summary = daySummary(
       [
         ev('a', base, 3600, 'Study', { domain: 'leetcode.com', endTs: base + 3600000 }),

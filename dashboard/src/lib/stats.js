@@ -325,7 +325,8 @@ export function attentionScore(events, days = 1, now = Date.now()) {
   };
 }
 
-export function daySummary(events, now = Date.now()) {  const today = eventsOnDay(events, dayKeyLocal(new Date(now)));
+export function daySummary(events, now = Date.now()) {
+  const today = eventsOnDayAt3am(events, dayKeyAt3am(now));
   const a = aggregate(today);
   let studySeconds = 0;
   for (const [c, s] of Object.entries(a.byCategory)) {
