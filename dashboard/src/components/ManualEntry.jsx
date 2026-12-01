@@ -3,6 +3,7 @@ import { db, doc, setDoc } from '../firebase.js';
 import { CATEGORY_KEYS, CATEGORIES } from '../lib/categories.js';
 import { pad } from '../lib/stats.js';
 import { buildWebEvent, makeEventId } from '../lib/events.js';
+import { errorMessage } from '../lib/errors.js';
 
 const EVENT_TYPES = ['STUDY_SESSION', 'APP_SESSION', 'manual'];
 
@@ -69,7 +70,7 @@ export default function ManualEntry({ user }) {
       setDomain('');
       setTitle('');
     } catch (err) {
-      flash(err.message, false);
+      flash(errorMessage(err, 'Could not save the entry. Try again.'), false);
     } finally {
       setBusy(false);
     }

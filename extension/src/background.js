@@ -27,6 +27,8 @@ let authReady = false;
 let currentUser = null;
 let syncFailures = 0;
 let lastSyncAttempt = 0;
+let quotaBlockedUntil = 0;
+let lastSyncError = '';
 let unsubscribeSettings = null;
 let flushQueue = Promise.resolve();
 let syncQueue = Promise.resolve();
@@ -429,9 +431,12 @@ function syncBuffer() {
 
 async function _syncBuffer() {
   if (!currentUser || !db) return;
+  // Quota exhausted: stop hammering Firestore, keep buffering locally.
+  if (Date.now() < quotaBlockedUntil) return;
   const bufferAll = await getBuffer();
   if (!bufferAll.length) {
     syncFailures = 0;
+    lastSyncError = '';
     return;
   }
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -475,17 +480,20 @@ async function _syncBuffer() {
     } catch (err) {
       if (err.code === 'resource-exhausted') {
         // Quota exceeded: prune the chunks that did commit so they are not
-        // re-sent, then retry the rest on a later tick.
+        // re-sent, then pause syncs for a while instead of retrying every tick.
         syncFailures = 0; // Don't count quota errors as failures
+        lastSyncError = 'quota';
+        quotaBlockedUntil = Date.now() + 15 * 60 * 1000;
         if (committedIds.length) {
           await withBufferLock(async () => {
             const fresh = await getBuffer();
             await safeSetBuffer(fresh.filter((e) => !committedIds.includes(e.id)));
           });
         }
-        return; // Will retry on next tick
+        return; // Will retry after the pause
       }
       syncFailures += 1;
+      lastSyncError = err.code || 'error';
       console.warn('LifeLensIQ sync chunk failed', err);
       break;
     }
@@ -501,6 +509,8 @@ async function _syncBuffer() {
       await safeSetBuffer(remaining);
     });
     syncFailures = 0;
+    lastSyncError = '';
+    quotaBlockedUntil = 0;
     lastSyncAttempt = 0;
     await setLastSyncTs();
     broadcastSyncStatus(remainingCount); // Send actual pending count
@@ -681,6 +691,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         online,
         pending: buffer.length,
         lastSyncTs,
+        lastSyncError,
         session: session
           ? {
               domain: session.domain,

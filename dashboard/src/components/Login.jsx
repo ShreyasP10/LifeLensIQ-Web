@@ -10,6 +10,8 @@ import {
   setDoc,
 } from '../firebase.js';
 
+import { errorMessage } from '../lib/errors.js';
+
 async function afterAuth(user) {
   await setDoc(
     doc(db, 'users', user.uid, 'settings', 'profile'),
@@ -27,6 +29,7 @@ export default function Login() {
 
   async function submit(e) {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     setError('');
     try {
@@ -36,19 +39,20 @@ export default function Login() {
           : await createUserWithEmailAndPassword(auth, email.trim(), password);
       await afterAuth(cred.user);
     } catch (err) {
-      setError(err.message || 'Authentication failed');
+      setError(errorMessage(err, 'Authentication failed. Please try again.'));
       setBusy(false);
     }
   }
 
   async function google() {
+    if (busy) return;
     setBusy(true);
     setError('');
     try {
       const cred = await signInWithPopup(auth, googleProvider);
       await afterAuth(cred.user);
     } catch (err) {
-      setError(err.message || 'Google sign-in failed');
+      setError(errorMessage(err, 'Google sign-in failed. Please try again.'));
       setBusy(false);
     }
   }

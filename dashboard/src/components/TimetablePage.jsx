@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { db, doc, setDoc } from '../firebase.js';
 import { normalizeTimetable, todayClasses, minutesFromHHMM, sampleTimetable } from '../lib/timetable.js';
+import { errorMessage } from '../lib/errors.js';
 
 export default function TimetablePage({ user, timetable }) {
   const [text, setText] = useState('');
@@ -47,7 +48,7 @@ export default function TimetablePage({ user, timetable }) {
       setSaved('Timetable saved. It now shows on the Overview page.');
       setTimeout(() => setSaved(''), 3500);
     } catch (err) {
-      setError(err.message);
+      setError(errorMessage(err, 'Could not save the timetable. Try again.'));
     } finally {
       setBusy(false);
     }

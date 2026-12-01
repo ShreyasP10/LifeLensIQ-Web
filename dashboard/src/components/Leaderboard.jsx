@@ -10,16 +10,25 @@ import {
   setDoc,
 } from '../firebase.js';
 import { aggregate, formatDuration, lastNDays, dayKey } from '../lib/stats.js';
+import { errorMessage } from '../lib/errors.js';
 
 export default function Leaderboard({ user, events }) {
   const [rows, setRows] = useState([]);
   const [saved, setSaved] = useState('');
+  const [rowsError, setRowsError] = useState('');
   const [sortBy, setSortBy] = useState('score');
   const [queryText, setQueryText] = useState('');
 
   useEffect(() => {
     const q = query(collection(db, 'leaderboard'), orderBy('score', 'desc'));
-    const unsub = onSnapshot(q, (snap) => setRows(snap.docs.map((d) => ({ uid: d.id, ...d.data() }))));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        setRows(snap.docs.map((d) => ({ uid: d.id, ...d.data() })));
+        setRowsError('');
+      },
+      (err) => setRowsError(errorMessage(err, 'Could not load the leaderboard.'))
+    );
     return unsub;
   }, []);
 
@@ -43,15 +52,19 @@ export default function Leaderboard({ user, events }) {
 
   async function refreshMyScore() {
     const name = user.email ? user.email.split('@')[0] : 'anonymous';
-    await setDoc(doc(db, 'leaderboard', user.uid), {
-      displayName: name,
-      score: myScore.score,
-      totalSeconds: Math.round(myScore.totalSeconds),
-      sampleDays: Object.keys(myScore.byDay).length,
-      lastUpdated: Date.now(),
-    });
-    setSaved('Score published. It is visible to other users (score only).');
-    setTimeout(() => setSaved(''), 3000);
+    try {
+      await setDoc(doc(db, 'leaderboard', user.uid), {
+        displayName: name,
+        score: myScore.score,
+        totalSeconds: Math.round(myScore.totalSeconds),
+        sampleDays: Object.keys(myScore.byDay).length,
+        lastUpdated: Date.now(),
+      });
+      setSaved('Score published. It is visible to other users (score only).');
+    } catch (err) {
+      setSaved(errorMessage(err, 'Could not publish your score. Try again.'));
+    }
+    setTimeout(() => setSaved(''), 4000);
   }
 
   return (
@@ -80,6 +93,8 @@ export default function Leaderboard({ user, events }) {
           <option value="active">Sort by active time</option>
         </select>
       </div>
+
+      {rowsError && <p className="error" style={{ marginBottom: 10 }}>{rowsError}</p>}
 
       <table style={{ marginTop: 14 }}>
         <thead>

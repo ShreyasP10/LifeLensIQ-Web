@@ -15,6 +15,7 @@ import {
 } from '../firebase.js';
 import { CATEGORY_KEYS, CATEGORY_COLORS } from '../lib/categories.js';
 import { formatTime, formatDuration } from '../lib/stats.js';
+import { errorMessage } from '../lib/errors.js';
 import { rulesByCategory } from '../../../extension/src/shared/categories.js';
 
 const SITE_CATALOG = rulesByCategory();
@@ -71,7 +72,7 @@ export default function SettingsPage({ user, settings, events }) {
       );
       flash('Daily focus target saved.');
     } catch (err) {
-      flash(err.message, false);
+      flash(errorMessage(err, 'Could not save the focus target.'), false);
     }
   }
 
@@ -120,7 +121,7 @@ export default function SettingsPage({ user, settings, events }) {
       );
       flash('Category overrides saved.');
     } catch (err) {
-      flash(err.message, false);
+      flash(errorMessage(err, 'Could not save the category override.'), false);
     }
   }
 
@@ -140,7 +141,7 @@ export default function SettingsPage({ user, settings, events }) {
       await deleteDoc(doc(db, 'leaderboard', user.uid)).catch(() => {});
       flash('All your data has been deleted.');
     } catch (err) {
-      flash('Delete failed: ' + err.message, false);
+      flash('Delete failed: ' + errorMessage(err, 'unknown error'), false);
     } finally {
       setBusyDelete(false);
       setConfirmDelete(false);

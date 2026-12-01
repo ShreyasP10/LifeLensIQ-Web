@@ -471,6 +471,10 @@ main {
 }
 
 .banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   padding: 10px 16px;
   border-radius: 12px;
   margin-bottom: 16px;
@@ -480,14 +484,26 @@ main {
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
 }
+.banner-action {
+  flex: 0 0 auto;
+}
 .banner.error {
   background: rgba(248, 113, 113, 0.1);
   border: 1px solid rgba(248, 113, 113, 0.35);
   color: #fecaca;
 }
+.banner.warn {
+  background: rgba(250, 204, 21, 0.1);
+  border: 1px solid rgba(250, 204, 21, 0.35);
+  color: #fde68a;
+}
 html[data-theme='light'] .banner.error {
   background: rgba(220, 38, 38, 0.07);
   color: #b91c1c;
+}
+html[data-theme='light'] .banner.warn {
+  background: rgba(202, 138, 4, 0.08);
+  color: #92400e;
 }
 
 .demo-banner {

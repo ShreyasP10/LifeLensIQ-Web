@@ -12,6 +12,7 @@ import {
 import { toCSV, toRawJSON, toStatsJSON, downloadBlob } from '../lib/export.js';
 import { buildMLDataset } from '../lib/ml.js';
 import { pad } from '../lib/stats.js';
+import { errorMessage } from '../lib/errors.js';
 
 const PAGE = 1000;
 const MAX_TOTAL = 100000;
@@ -36,8 +37,17 @@ export default function ExportPanel({ user }) {
   }
 
   async function fetchAll() {
+    if (busy) return;
+    if (!from || !to) {
+      setError('Pick a start and end date first.');
+      return;
+    }
     const fromTs = new Date(`${from}T00:00:00`).getTime();
     const toTs = new Date(`${to}T23:59:59.999`).getTime();
+    if (!Number.isFinite(fromTs) || !Number.isFinite(toTs) || fromTs > toTs) {
+      setError('The start date must be before the end date.');
+      return;
+    }
     setBusy(true);
     setError('');
     setResult(null);
@@ -66,7 +76,7 @@ export default function ExportPanel({ user }) {
       setProgress('');
       setResult({ events: out, range: { from, to }, truncated: out.length >= MAX_TOTAL });
     } catch (err) {
-      setError(err.message);
+      setError(errorMessage(err, 'Could not load records. Try a smaller date range.'));
     } finally {
       setBusy(false);
     }

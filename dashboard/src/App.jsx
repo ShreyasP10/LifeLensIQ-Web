@@ -20,6 +20,7 @@ import { CATEGORIES } from './lib/categories.js';
 import { classify, matchOverride } from '../../extension/src/shared/categories.js';
 import { detectAnomalies } from './lib/insights.js';
 import { normalizeTimetable } from './lib/timetable.js';
+import { friendlyError } from './lib/errors.js';
 import Login from './components/Login.jsx';
 import Overview from './components/Overview.jsx';
 import Timeline from './components/Timeline.jsx';
@@ -115,16 +116,34 @@ function Dashboard({ user }) {
   const [syncing, setSyncing] = useState(false);
   const [lastSync, setLastSync] = useState(null);
   const [timetable, setTimetable] = useState(null);
+  const [online, setOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine));
+  const [retryTick, setRetryTick] = useState(0);
+
+  useEffect(() => {
+    const goOnline = () => {
+      setOnline(true);
+      setRetryTick((t) => t + 1);
+    };
+    const goOffline = () => setOnline(false);
+    window.addEventListener('online', goOnline);
+    window.addEventListener('offline', goOffline);
+    return () => {
+      window.removeEventListener('online', goOnline);
+      window.removeEventListener('offline', goOffline);
+    };
+  }, []);
 
   const syncNow = async () => {
+    if (syncing) return;
     setSyncing(true);
     try {
       const q = query(collection(db, 'users', user.uid, 'events'), orderBy('ts', 'desc'), limit(10000));
       const snap = await getDocs(q);
       setEvents(dedupeOverlaps(snap.docs.map((d) => normalizeEvent(d.data()))));
       setLastSync(Date.now());
+      setDataError('');
     } catch (err) {
-      setDataError(err.message);
+      setDataError(friendlyError(err).message);
     } finally {
       setSyncing(false);
     }
@@ -205,7 +224,7 @@ function Dashboard({ user }) {
       // Optimistic update
       setEvents((prev) => prev ? prev.filter((e) => e.id !== eventId) : null);
     } catch (err) {
-      setDataError(err.message);
+      setDataError(friendlyError(err).message);
     }
   };
 
@@ -218,6 +237,11 @@ function Dashboard({ user }) {
   const applyTimer = useRef(0);
   const lastApply = useRef(0);
   useEffect(() => {
+    let alive = true;
+    let timer = 0;
+    let delay = 5000;
+    let unsub = null;
+
     const apply = () => {
       const snap = latestSnap.current;
       latestSnap.current = null;
@@ -228,27 +252,50 @@ function Dashboard({ user }) {
       const next = dedupeOverlaps(snap.docs.map((d) => normalizeEvent(d.data())));
       startTransition(() => setEvents(next));
     };
-    const unsub = onSnapshot(
-      query(collection(db, 'users', user.uid, 'events'), orderBy('ts', 'desc'), limit(10000)),
-      (snap) => {
-        latestSnap.current = snap;
-        const since = Date.now() - lastApply.current;
-        if (lastApply.current && since < 10000) {
-          if (!applyTimer.current) {
-            applyTimer.current = setTimeout(apply, 10000 - since);
+
+    const connect = () => {
+      if (!alive) return;
+      // While offline the SDK fails instantly; wait for the 'online' event instead
+      // of burning retries.
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        timer = setTimeout(connect, 30000);
+        return;
+      }
+      unsub = onSnapshot(
+        query(collection(db, 'users', user.uid, 'events'), orderBy('ts', 'desc'), limit(10000)),
+        (snap) => {
+          delay = 5000;
+          setDataError('');
+          latestSnap.current = snap;
+          const since = Date.now() - lastApply.current;
+          if (lastApply.current && since < 10000) {
+            if (!applyTimer.current) {
+              applyTimer.current = setTimeout(apply, 10000 - since);
+            }
+          } else {
+            apply();
           }
-        } else {
-          apply();
+        },
+        (err) => {
+          const info = friendlyError(err);
+          setDataError(info.message);
+          if (!info.retryable) return;
+          const wait = Math.min(delay, 5 * 60 * 1000) + Math.floor(Math.random() * 1000);
+          delay = Math.min(delay * 2, 5 * 60 * 1000);
+          timer = setTimeout(connect, wait);
         }
-      },
-      (err) => setDataError(err.message)
-    );
+      );
+    };
+
+    connect();
     return () => {
-      unsub();
+      alive = false;
+      clearTimeout(timer);
       clearTimeout(applyTimer.current);
       latestSnap.current = null;
+      if (unsub) unsub();
     };
-  }, [user.uid]);
+  }, [user.uid, retryTick]);
 
   useEffect(() => {
     const ref = doc(db, 'users', user.uid, 'settings', 'profile');
@@ -411,7 +458,24 @@ function Dashboard({ user }) {
         <span className="muted email">{user.email}</span>
       </nav>
 
-      {dataError && <div className="banner error">{dataError}</div>}
+      {(!online || dataError) && (
+        <div className={`banner ${online ? 'error' : 'warn'}`} role="status" aria-live="polite">
+          <span>
+            {!online
+              ? 'Offline — showing the data already loaded. Live updates resume automatically when your connection returns.'
+              : dataError}
+          </span>
+          <button
+            className="mini banner-action"
+            onClick={() => {
+              setDataError('');
+              setRetryTick((t) => t + 1);
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {!live && (
         <div className="demo-banner">

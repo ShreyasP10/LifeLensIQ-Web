@@ -9,7 +9,7 @@ import {
   sendPasswordResetEmail,
   signOut,
 } from '../shared/firebase.js';
-import { collection, query, where, getDocs, doc, getDoc, setDoc, deleteDoc, writeBatch, orderBy, limit } from 'firebase/firestore';
+import { collection, query, where, getDocs, getAggregateFromServer, sum, doc, getDoc, setDoc, deleteDoc, writeBatch, orderBy, limit } from 'firebase/firestore';
 import { categoryColor, CATEGORY_KEYS, CATEGORY_WEIGHTS } from '../shared/categories.js';
 import { DASHBOARD_URL } from '../shared/firebase-config.js';
 
@@ -17,6 +17,8 @@ let auth = null;
 let db = null;
 let liveTick = null;
 let cachedEvents = null;
+let cachedEventsAt = 0;
+let cachedEventsLimit = 0;
 let cachedSettings = null;
 let currentTab = 'overview';
 
@@ -28,6 +30,35 @@ const el = (id) => document.getElementById(id);
 // injection can still spoof UI or exfiltrate via remote resource loads.
 const esc = (v) =>
   String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const AUTH_ERRORS = {
+  'auth/too-many-requests': 'Too many attempts in a short time. Wait a few minutes, then try again.',
+  'auth/network-request-failed': 'Network problem — check your connection and try again.',
+  'auth/invalid-credential': 'Email or password is incorrect. If you signed up with Google, use "Continue with Google".',
+  'auth/invalid-login-credentials': 'Email or password is incorrect. If you signed up with Google, use "Continue with Google".',
+  'auth/wrong-password': 'Email or password is incorrect.',
+  'auth/user-not-found': 'No account found for this email. Try signing up instead.',
+  'auth/email-already-in-use': 'An account with this email already exists. Sign in instead.',
+  'auth/weak-password': 'Password must be at least 6 characters.',
+  'auth/invalid-email': 'Enter a valid email address.',
+  'auth/popup-closed-by-user': 'Google sign-in was closed before it finished. Try again.',
+  'auth/popup-blocked': 'The Google sign-in window was blocked — allow popups and retry.',
+  'auth/operation-not-allowed': 'This sign-in method is not enabled in your Firebase project.',
+  'auth/user-disabled': 'This account has been disabled.',
+};
+
+function authErrorMessage(err) {
+  const code = err?.code || '';
+  if (AUTH_ERRORS[code]) return AUTH_ERRORS[code];
+  const msg = err?.message || 'Authentication failed';
+  if (msg.includes('OAuth2 client id is invalid') || msg.includes('bad client id') || msg.includes('Bad client id')) {
+    return 'Google OAuth Client ID error: In Google Cloud Console, ensure Client ID has Application type "Chrome extension" and Item ID "ekbpbhohopilcigecminlohjemoopabc".';
+  }
+  if (msg.toLowerCase().includes('quota')) {
+    return 'Daily data limit reached. Your data is safe — try again after the quota resets.';
+  }
+  return msg;
+}
 
 function show(view) {
   el('auth-view')?.classList.toggle('hidden', view !== 'auth');
@@ -99,10 +130,29 @@ async function getTodayActiveSeconds() {
   const fb = getFirebase();
   if (fb.db && fb.auth.currentUser) {
     try {
-      const q = query(collection(fb.db, 'users', fb.auth.currentUser.uid, 'events'), where('ts', '>=', startTs), where('ts', '<=', Date.now()));
-      const snap = await getDocs(q);
-      snap.forEach(d => { seconds += d.data().durationSeconds || 0; });
-    } catch {}
+      // Aggregation reads index entries, not every document — keeps the popup
+      // inside Firestore's free daily read quota.
+      const agg = await getAggregateFromServer(
+        query(
+          collection(fb.db, 'users', fb.auth.currentUser.uid, 'events'),
+          where('ts', '>=', startTs),
+          where('ts', '<=', now)
+        ),
+        { total: sum('durationSeconds') }
+      );
+      seconds += Number(agg.data().total) || 0;
+    } catch {
+      try {
+        const q = query(
+          collection(fb.db, 'users', fb.auth.currentUser.uid, 'events'),
+          where('ts', '>=', startTs),
+          where('ts', '<=', now),
+          limit(2000)
+        );
+        const snap = await getDocs(q);
+        snap.forEach((d) => { seconds += d.data().durationSeconds || 0; });
+      } catch {}
+    }
   }
   return seconds;
 }
@@ -131,16 +181,22 @@ async function getState() {
   } catch { return null; }
 }
 
-const FALLBACK_STATE = { paused: false, online: true, pending: 0, lastSyncTs: null, session: null };
+const FALLBACK_STATE = { paused: false, online: true, pending: 0, lastSyncTs: null, lastSyncError: '', session: null };
 
-async function fetchEvents(limitN = 500) {
+const EVENTS_CACHE_MS = 60 * 1000;
+
+async function fetchEvents(limitN = 500, force = false) {
   const fb = getFirebase();
   if (!fb.db || !fb.auth.currentUser) return [];
+  const fresh = cachedEvents && !force && Date.now() - cachedEventsAt < EVENTS_CACHE_MS && limitN <= cachedEventsLimit;
+  if (fresh) return cachedEvents.slice(0, limitN);
   try {
     const q = query(collection(fb.db, 'users', fb.auth.currentUser.uid, 'events'), orderBy('ts', 'desc'), limit(limitN));
     const snap = await getDocs(q);
     const evs = snap.docs.map(d => d.data());
     cachedEvents = evs;
+    cachedEventsAt = Date.now();
+    cachedEventsLimit = limitN;
     return evs;
   } catch { return cachedEvents || []; }
 }
@@ -149,7 +205,13 @@ async function refresh() {
   const user = auth ? auth.currentUser : null;
   const state = await getState();
   show(user ? 'app' : 'auth');
-  if (!user) { setDot('off'); return; }
+  if (!user) {
+    cachedEvents = null;
+    cachedEventsAt = 0;
+    cachedEventsLimit = 0;
+    setDot('off');
+    return;
+  }
   if (el('user-email')) el('user-email').textContent = user.email || user.uid;
   if (el('settings-email')) el('settings-email').textContent = user.email || user.uid;
   if (el('settings-uid')) el('settings-uid').textContent = user.uid;
@@ -170,7 +232,11 @@ async function refresh() {
   const byCat = {}; for (const ev of buffer) if (ev.ts >= startTs && ev.ts <= now) { const c = ev.category || 'Other'; byCat[c] = (byCat[c]||0)+(ev.durationSeconds||0); }
   const todayActiveSeconds = await getTodayActiveSeconds();
   if (el('today-active')) el('today-active').textContent = `${Math.round(todayActiveSeconds/60)} min`;
-  if (el('pending-sync')) el('pending-sync').textContent = state ? `${s.pending}${!s.online ? ' (offline)' : ''}` : '— (reload extension)';
+  if (el('pending-sync')) {
+    let pendingText = state ? `${s.pending}${!s.online ? ' (offline)' : ''}` : '— (reload extension)';
+    if (state && s.lastSyncError === 'quota') pendingText += ' · quota pause';
+    el('pending-sync').textContent = pendingText;
+  }
   if (el('last-sync')) el('last-sync').textContent = state ? fmtAgo(s.lastSyncTs) : '—';
   renderCategories(byCat);
   if (currentTab === 'timeline') renderTimeline(cachedEvents || []);
@@ -314,7 +380,7 @@ function renderTimeline(evs) {
     div.innerHTML = `<div class="bar" style="background:${categoryColor(ev.category)}"></div><div class="meta"><div class="domain">${esc(ev.domain||'unknown')} <span class="tag">${esc(ev.category||'Other')}</span></div><div class="path">${formatTime(ev.ts)} → ${formatTime(ev.endTs||ev.ts)} · ${esc(ev.title||ev.path||'')}</div></div><div class="dur">${formatDuration(ev.durationSeconds)} <button class="mini danger del-btn" data-id="${esc(ev.eventId||ev.id)}">Delete</button></div>`;
     const del = div.querySelector('.del-btn'); del.addEventListener('click', async () => {
       if (!confirm('Delete this entry?')) return;
-      try { const fb=getFirebase(); await deleteDoc(doc(fb.db,'users',fb.auth.currentUser.uid,'events', ev.eventId||ev.id)); div.remove(); } catch(e){ alert(e.message); }
+      try { const fb=getFirebase(); await deleteDoc(doc(fb.db,'users',fb.auth.currentUser.uid,'events', ev.eventId||ev.id)); div.remove(); } catch(e){ alert(authErrorMessage(e)); }
     });
     list.appendChild(div);
   });
@@ -567,11 +633,7 @@ async function runGoogleSignIn() {
     console.error('Google sign-in failed:', err);
     const ae = el('auth-error');
     if (ae) {
-      let msg = err.message || 'Google sign-in failed';
-      if (msg.includes('OAuth2 client id is invalid') || msg.includes('bad client id') || msg.includes('Bad client id')) {
-        msg = 'Google OAuth Client ID error: In Google Cloud Console, ensure Client ID has Application type "Chrome extension" and Item ID "ekbpbhohopilcigecminlohjemoopabc".';
-      }
-      ae.textContent = msg;
+      ae.textContent = authErrorMessage(err);
       ae.classList.remove('hidden');
       ae.style.color = '#ef4444';
     }
@@ -622,7 +684,7 @@ async function main() {
       }
     } catch (err) {
       if (ae) {
-        ae.textContent = err.message || 'Failed to send password reset email';
+        ae.textContent = authErrorMessage(err);
         ae.classList.remove('hidden');
         ae.style.color = '#ef4444';
       }
@@ -654,11 +716,7 @@ async function main() {
     } catch (err) {
       const ae = el('auth-error');
       if (ae) {
-        let msg = err.message || 'Authentication failed';
-        if (err.code === 'auth/invalid-credential') {
-          msg = 'Invalid credentials. If your account was originally registered with Google, use "Continue with Google", or reset your password using the link below.';
-        }
-        ae.textContent = msg;
+        ae.textContent = authErrorMessage(err);
         ae.classList.remove('hidden');
         ae.style.color = '#ef4444';
       }
@@ -675,8 +733,22 @@ async function main() {
   });
   el('logout-btn')?.addEventListener('click', async () => { await signOut(auth).catch(()=>{}); refresh(); });
   el('signout-btn')?.addEventListener('click', async () => { await signOut(auth).catch(()=>{}); refresh(); });
-  el('sync-btn')?.addEventListener('click', () => { chrome.runtime.sendMessage({ type:'syncNow' }).catch(()=>{}); if(el('pending-sync')) el('pending-sync').textContent='…'; setTimeout(refresh,1500); });
-  el('sync-now-btn')?.addEventListener('click', () => { chrome.runtime.sendMessage({ type:'syncNow' }).catch(()=>{}); });
+  const triggerSync = async (btn) => {
+    if (!btn || btn.dataset.syncBusy === '1') return;
+    btn.dataset.syncBusy = '1';
+    btn.disabled = true;
+    try {
+      await chrome.runtime.sendMessage({ type: 'syncNow' });
+    } catch {}
+    if (el('pending-sync')) el('pending-sync').textContent = '…';
+    setTimeout(() => {
+      btn.dataset.syncBusy = '';
+      btn.disabled = false;
+      refresh();
+    }, 2000);
+  };
+  el('sync-btn')?.addEventListener('click', (e) => triggerSync(e.currentTarget));
+  el('sync-now-btn')?.addEventListener('click', (e) => triggerSync(e.currentTarget));
   el('pause-toggle')?.addEventListener('change', (e) => { const paused=e.target.checked; chrome.runtime.sendMessage({ type:'setPause', paused }).catch(()=>{}); setTimeout(refresh,300); });
   el('dashboard-btn')?.addEventListener('click', () => { chrome.tabs.create({ url: DASHBOARD_URL }); });
   el('options-btn')?.addEventListener('click', () => { chrome.runtime.openOptionsPage(); });

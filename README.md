@@ -28,6 +28,7 @@
 ## Features (v0.6.9)
 
 **Dashboard**
+- **Resilience:** offline banner, automatic reconnect with exponential backoff, and plain-language quota/rate-limit messages; when a read fails the last loaded data stays on screen instead of going blank.
 - Overview with a **Today / 7 days / 30 days** range switcher: score ring, stacked daily bar chart (productive vs neutral vs distracting), category pie, trend badges (score + active time vs the previous period), a **focus streak** counter, an **AI-ready insights panel** (top-site trend vs previous period, most/least productive weekday, peak hour, late-night usage, distracting-time share) and a **GitHub-style productivity heatmap** (26 weeks, weighted by category).
 - Timeline with **category filter chips** (with counts), event-type filter, free-text search, pagination, and a per-site **Analyse drilldown** (per-hour pattern, weekday comparison, 14-day trend) — click the Analyse button on any event.
 - **Log tab for manual entry** — record non-browser activities (mobile, offline study, phone calls) tagged `eventType = "manual"`; they flow into every view and the ML export.
@@ -36,6 +37,7 @@
 - **Light/Dark theme toggle** (persisted in localStorage) — charts, tooltips, and all components adapt.
 
 **Extension**
+- **Quota-aware sync:** when Firestore's daily write quota is hit, sync pauses for 15 minutes instead of retrying every minute; events keep buffering locally and the popup shows the pending count and a "quota pause" note.
 - Popup shows the **live tracked session** (domain + elapsed time), a mini bar breakdown of today's activity by category, pending-sync count, **last sync time**, online/offline status, and a **Pause/resume tracking** toggle (privacy).
 - Sync hardening: last-sync timestamp persisted, exponential backoff on repeated chunk failures, offline detection (skips attempts while disconnected).
 - `getState` message API lets the popup query background state instead of guessing from stale local data.
