@@ -10,6 +10,9 @@ import {
 } from 'firebase/auth';
 import {
   getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   collection as f_collection,
   doc as f_doc,
   query as f_query,
@@ -58,7 +61,20 @@ if (live) {
   );
 }
 
-export const db = live ? getFirestore(app) : createDemoDb();
+// Persist the Firestore cache in IndexedDB: reloads reuse what was already
+// fetched instead of re-reading thousands of documents from the server.
+function liveDb() {
+  try {
+    return initializeFirestore(app, {
+      localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+    });
+  } catch {
+    // Storage can be unavailable (private windows, blocked IndexedDB).
+    return getFirestore(app);
+  }
+}
+
+export const db = live ? liveDb() : createDemoDb();
 export const auth = live ? getAuth(app) : createDemoAuth();
 export const googleProvider = new GoogleAuthProvider();
 

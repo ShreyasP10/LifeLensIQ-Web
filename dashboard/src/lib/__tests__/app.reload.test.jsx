@@ -14,6 +14,7 @@ vi.mock('../../firebase.js', () => ({
   collection: () => ({}),
   orderBy: () => ({}),
   limit: () => ({}),
+  where: () => ({}),
   onSnapshot: (_q, next) => {
     next({ docs: [], exists: () => false, data: () => undefined });
     return () => {};

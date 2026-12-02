@@ -8,6 +8,7 @@ import {
   collection,
   orderBy,
   limit,
+  where,
   onSnapshot,
   doc,
   getDocs,
@@ -41,6 +42,10 @@ const TABS = [
   ['log', 'Log'],
   ['settings', 'Settings'],
 ];
+
+// The live view shows the newest 10,000 records. Older history is fetched in
+// pages on request so the page and the free Firestore plan stay manageable.
+const HISTORY_PAGE = 5000;
 
 export default function App() {
   const [user, setUser] = useState(null);
@@ -108,6 +113,9 @@ function Dashboard({ user }) {
   };
   useEffect(() => () => clearTimeout(switchTimer.current), []);
   const [events, setEvents] = useState(null);
+  const [historyEvents, setHistoryEvents] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyDone, setHistoryDone] = useState(false);
   const [settings, setSettings] = useState({ domainCategories: {} });
   const [dataError, setDataError] = useState('');
   const [light, setLight] = useState(isLight());
@@ -149,9 +157,57 @@ function Dashboard({ user }) {
     }
   };
 
+  const loadOlder = async () => {
+    if (historyLoading || historyDone) return;
+    const base = mergedEvents || [];
+    let oldestTs = Infinity;
+    for (const ev of base) {
+      const t = Number(ev.ts) || 0;
+      if (t > 0 && t < oldestTs) oldestTs = t;
+    }
+    if (!Number.isFinite(oldestTs)) return;
+    setHistoryLoading(true);
+    try {
+      const q = query(
+        collection(db, 'users', user.uid, 'events'),
+        where('ts', '<', oldestTs),
+        orderBy('ts', 'desc'),
+        limit(HISTORY_PAGE)
+      );
+      const snap = await getDocs(q);
+      const known = new Set(base.map((ev) => ev.id));
+      const fresh = snap.docs
+        .map((d) => normalizeEvent(d.data()))
+        .filter((ev) => !known.has(ev.id));
+      if (fresh.length) setHistoryEvents((prev) => [...prev, ...fresh]);
+      if (snap.size < HISTORY_PAGE || !fresh.length) setHistoryDone(true);
+      setDataError('');
+    } catch (err) {
+      setDataError(friendlyError(err).message);
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const mergedEvents = useMemo(() => {
+    if (!events) return null;
+    if (!historyEvents.length) return events;
+    return dedupeOverlaps([...historyEvents, ...events]);
+  }, [events, historyEvents]);
+
+  const historyOldest = useMemo(() => {
+    if (!mergedEvents || !mergedEvents.length) return null;
+    let min = Infinity;
+    for (const ev of mergedEvents) {
+      const t = Number(ev.ts) || 0;
+      if (t > 0 && t < min) min = t;
+    }
+    return Number.isFinite(min) ? min : null;
+  }, [mergedEvents]);
+
   const anomalies = useMemo(
-    () => (events ? detectAnomalies(events, Date.now(), { timetable }) : []),
-    [events, timetable]
+    () => (mergedEvents ? detectAnomalies(mergedEvents, Date.now(), { timetable }) : []),
+    [mergedEvents, timetable]
   );
   const [dismissed, setDismissed] = useState({});
   const activeAlerts = anomalies.filter((a) => !dismissed[`${a.title}-${a.detail}`]);
@@ -162,9 +218,9 @@ function Dashboard({ user }) {
 
   const deviceOptions = useMemo(() => {
     const set = new Set();
-    for (const ev of events || []) set.add(eventDevice(ev));
+    for (const ev of mergedEvents || []) set.add(eventDevice(ev));
     return ['all', ...set];
-  }, [events]);
+  }, [mergedEvents]);
 
   const deviceLabel = (id) => {
     if (id === 'all') return 'All devices';
@@ -174,9 +230,9 @@ function Dashboard({ user }) {
   };
 
   const effectiveEvents = useMemo(() => {
-    if (!events) return null;
+    if (!mergedEvents) return null;
     const overrides = settings.domainCategories || {};
-    return events.map((ev) => {
+    return mergedEvents.map((ev) => {
       if (!ev.domain) return ev;
       const forced = matchOverride(ev.domain, ev.path || '', overrides);
       if (forced && forced !== ev.category) return { ...ev, category: forced };
@@ -184,7 +240,7 @@ function Dashboard({ user }) {
       const c = classify(ev.domain, ev.path || '', overrides);
       return c !== CATEGORIES.OTHER ? { ...ev, category: c } : ev;
     });
-  }, [events, settings]);
+  }, [mergedEvents, settings]);
 
   const filteredEvents = useMemo(() => {
     const base = effectiveEvents || [];
@@ -222,7 +278,8 @@ function Dashboard({ user }) {
     try {
       await deleteDoc(doc(db, 'users', user.uid, 'events', eventId));
       // Optimistic update
-      setEvents((prev) => prev ? prev.filter((e) => e.id !== eventId) : null);
+      setEvents((prev) => (prev ? prev.filter((e) => e.id !== eventId) : null));
+      setHistoryEvents((prev) => prev.filter((e) => e.id !== eventId));
     } catch (err) {
       setDataError(friendlyError(err).message);
     }
@@ -340,7 +397,7 @@ function Dashboard({ user }) {
       case 'log':
         return <ManualEntry user={user} />;
       case 'settings':
-        return <SettingsPage user={user} settings={settings} events={events || []} />;
+        return <SettingsPage user={user} settings={settings} events={mergedEvents || []} />;
       default:
         return null;
     }
@@ -486,6 +543,26 @@ function Dashboard({ user }) {
       )}
 
       <main aria-busy={skeleton ? true : undefined}>
+        {events && events.length > 0 && (
+          <div className="history-bar">
+            <span className="muted">
+              {historyOldest
+                ? `Showing ${mergedEvents.length.toLocaleString()} records · oldest ${new Date(historyOldest).toLocaleDateString()}`
+                : `Showing ${mergedEvents ? mergedEvents.length.toLocaleString() : 0} records`}
+              {historyDone ? ' · all history loaded' : ''}
+            </span>
+            {!historyDone && (
+              <button
+                className="mini"
+                onClick={loadOlder}
+                disabled={historyLoading}
+                title="Fetch older records from your account"
+              >
+                {historyLoading ? 'Loading older records…' : 'Load older data'}
+              </button>
+            )}
+          </div>
+        )}
         {Array.from(mounted).map((key) => (
           <div key={key} style={{ display: tab === key ? '' : 'none' }}>
             <ErrorBoundary>{renderTab(key)}</ErrorBoundary>
