@@ -10,6 +10,7 @@ vi.mock('../../firebase.js', () => ({
     cb({ uid: 'test-user', email: 't@example.com' });
     return () => {};
   },
+  setUid: (u) => { /* no-op */ },
   query: () => ({}),
   collection: () => ({}),
   orderBy: () => ({}),
