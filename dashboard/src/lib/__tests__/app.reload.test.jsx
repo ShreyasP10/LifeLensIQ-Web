@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
-import { describe, it, expect, vi } from 'vitest';
-import { render } from '@testing-library/react';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { render, waitFor, cleanup } from '@testing-library/react';
+
+afterEach(() => cleanup());
 
 vi.mock('../../firebase.js', () => ({
   live: true,
@@ -10,7 +12,6 @@ vi.mock('../../firebase.js', () => ({
     cb({ uid: 'test-user', email: 't@example.com' });
     return () => {};
   },
-  setUid: (u) => { /* no-op */ },
   query: () => ({}),
   collection: () => ({}),
   orderBy: () => ({}),
@@ -52,8 +53,9 @@ describe('App initial load (reload path)', () => {
 
   it('renders the Overview skeleton/content path with empty data', async () => {
     const { container } = render(<App />);
-    await new Promise((r) => setTimeout(r, 10));
-    expect(container.textContent).not.toBe('');
+    // Auth resolves in a passive effect, so wait rather than sampling once:
+    // the initial loading skeleton legitimately has no text yet.
+    await waitFor(() => expect(container.textContent).not.toBe(''));
     expect(container.querySelector('#root')).toBeFalsy();
   });
 });

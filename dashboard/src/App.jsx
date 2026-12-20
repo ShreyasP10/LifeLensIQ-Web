@@ -64,6 +64,14 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
 
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      setLoading(false);
+    });
+    return unsub;
+  }, []);
+
   if (loading)
     return (
       <div className="app" aria-busy="true">
@@ -118,6 +126,9 @@ function Dashboard({ user }) {
   };
   useEffect(() => () => clearTimeout(switchTimer.current), []);
   const [events, setEvents] = useState(null);
+  const [historyEvents, setHistoryEvents] = useState([]);
+  const [historySyncing, setHistorySyncing] = useState(false);
+  const [historyDone, setHistoryDone] = useState(false);
   const [settings, setSettings] = useState({ domainCategories: {} });
   const [dataError, setDataError] = useState('');
   const [light, setLight] = useState(isLight());
@@ -128,6 +139,10 @@ function Dashboard({ user }) {
   const [timetable, setTimetable] = useState(null);
   const [online, setOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine));
   const [retryTick, setRetryTick] = useState(0);
+  const localIdsRef = useRef(new Set());
+  const localLoadedForRef = useRef(null);
+  const historyRunningRef = useRef(false);
+  const historyRunRef = useRef(0);
 
 
   useEffect(() => {
@@ -144,39 +159,134 @@ function Dashboard({ user }) {
     };
   }, []);
 
+  // Archive raw (pre-dedupe) events to the local store once per id, so the
+  // month that just ended is already local when the calendar rolls over.
+  const archiveEvents = async (rawEvents) => {
+    const fresh = (rawEvents || []).filter((ev) => ev?.id && !localIdsRef.current.has(String(ev.id)));
+    if (!fresh.length) return;
+    for (const ev of fresh) localIdsRef.current.add(String(ev.id));
+    await putLocalEvents(user.uid, fresh);
+  };
+
+  const mergeHistory = (incoming) => {
+    if (!incoming?.length) return;
+    setHistoryEvents((prev) => {
+      const known = new Set(prev.map((ev) => String(ev.id)));
+      const fresh = incoming.filter((ev) => ev?.id && !known.has(String(ev.id)));
+      return fresh.length ? [...prev, ...fresh] : prev;
+    });
+  };
+
+  // Load everything before the current month from the local store, then —
+  // only if the saved sync state says it is incomplete — page the missing
+  // range from Firestore once, store it locally, and mark it done. Steady
+  // state on later loads: zero Firestore reads for history.
+  const syncHistory = async ({ force = false } = {}) => {
+    if (historyRunningRef.current) return;
+    const token = ++historyRunRef.current;
+    historyRunningRef.current = true;
+    setHistorySyncing(true);
+    const uid = user.uid;
+    const targetBefore = startOfMonth();
+    let local = [];
+    try {
+      local = await getLocalHistory(uid, targetBefore);
+      if (token !== historyRunRef.current) return;
+      if (local.length) setHistoryEvents(local);
+      if (localLoadedForRef.current !== uid) {
+        localIdsRef.current = await getLocalIds(uid);
+        localLoadedForRef.current = uid;
+        if (token !== historyRunRef.current) return;
+      }
+
+      const meta = force ? null : await getSyncMeta(uid);
+      if (token !== historyRunRef.current) return;
+      if (!force && meta?.doneFor >= targetBefore) {
+        setHistoryDone(true);
+        return;
+      }
+
+      let cursor =
+        !force && meta?.targetBefore === targetBefore && meta?.nextBefore ? meta.nextBefore : targetBefore;
+      let lowerBound = force ? 0 : meta?.doneFor || 0;
+      if (cursor === targetBefore && lowerBound < targetBefore) {
+        // Fresh target (first run or month rollover): skip any range already
+        // archived live from the local store, e.g. the month just ended.
+        let newestLocal = 0;
+        for (const ev of local) newestLocal = Math.max(newestLocal, Number(ev.ts) || 0);
+        if (newestLocal >= lowerBound) lowerBound = Math.max(lowerBound, newestLocal + 1);
+      }
+
+      const eventsCol = collection(db, 'users', uid, 'events');
+      for (;;) {
+        const clauses = [where('ts', '<', cursor)];
+        if (lowerBound > 0) clauses.push(where('ts', '>=', lowerBound));
+        clauses.push(orderBy('ts', 'desc'), limit(HISTORY_PAGE));
+        const snap = await getDocs(query(eventsCol, ...clauses));
+        if (token !== historyRunRef.current) return;
+        const raw = snap.docs.map((d) => normalizeEvent(d.data()));
+        if (!raw.length) break;
+        await archiveEvents(raw);
+        mergeHistory(raw);
+        let oldest = Infinity;
+        for (const ev of raw) oldest = Math.min(oldest, Number(ev.ts) || 0);
+        if (!Number.isFinite(oldest) || oldest >= cursor || oldest <= lowerBound || snap.docs.length < HISTORY_PAGE) break;
+        cursor = oldest;
+        await setSyncMeta(uid, { doneFor: lowerBound, targetBefore, nextBefore: cursor });
+        if (token !== historyRunRef.current) return;
+      }
+      await setSyncMeta(uid, { doneFor: targetBefore, targetBefore, nextBefore: null });
+      if (token !== historyRunRef.current) return;
+      setHistoryDone(true);
+      setDataError('');
+    } catch (err) {
+      // Local history (if any) is already on screen; only surface the error
+      // when there is nothing to show. The resumable cursor in the sync meta
+      // makes the next load pick up where this one stopped.
+      if (token === historyRunRef.current && !local.length) setDataError(friendlyError(err).message);
+    } finally {
+      if (token === historyRunRef.current) {
+        historyRunningRef.current = false;
+        setHistorySyncing(false);
+      }
+    }
+  };
+
+  const resyncHistory = async () => {
+    if (historyRunningRef.current) return;
+    await clearLocalUser(user.uid);
+    localIdsRef.current = new Set();
+    localLoadedForRef.current = null;
+    setHistoryEvents([]);
+    setHistoryDone(false);
+    if (events?.length) {
+      // Keep the current month archived through the wipe so the rollover
+      // guarantee survives a forced re-sync.
+      await putLocalEvents(user.uid, events);
+      for (const ev of events) localIdsRef.current.add(String(ev.id));
+      localLoadedForRef.current = user.uid;
+    }
+    await syncHistory({ force: true });
+  };
+
   const syncNow = async () => {
     if (syncing) return;
     if (!user || !user.uid) return;
     setSyncing(true);
     try {
-      const monthStart = startOfMonth();
-      const monthEnd = new Date(monthStart.getTime() + 30 * 24 * 60 * 60 * 1000 - 1).getTime();
-
-      // 1) Archive this month's events to the local store (idempotent)
-      const eventsCol = collection(db, 'users', user.uid, 'events');
-      const thisMonthQ = query(
-        eventsCol,
-        where('ts', '>=', monthStart),
-        where('ts', '<=', monthEnd),
-        orderBy('ts', 'desc'),
-        limit(HISTORY_PAGE)
-      );
-      const thisSnap = await getDocs(thisMonthQ);
-      const thisEvents = thisSnap.docs.map((d) => normalizeEvent(d.data()));
-      if (thisEvents.length) await putLocalEvents(user.uid, thisEvents);
-
-      // 2) Live query — only current month, not the whole tree
       const q = query(
-        eventsCol,
-        where('ts', '>=', monthStart),
-        where('ts', '<=', monthEnd),
+        collection(db, 'users', user.uid, 'events'),
+        where('ts', '>=', startOfMonth()),
         orderBy('ts', 'desc'),
-        limit(HISTORY_PAGE)
+        limit(10000)
       );
       const snap = await getDocs(q);
-      setEvents(dedupeOverlaps(snap.docs.map((d) => normalizeEvent(d.data()))));
+      const raw = snap.docs.map((d) => normalizeEvent(d.data()));
+      void archiveEvents(raw);
+      setEvents(dedupeOverlaps(raw));
       setLastSync(Date.now());
       setDataError('');
+      void syncHistory();
     } catch (err) {
       setDataError(friendlyError(err).message);
     } finally {
@@ -187,9 +297,21 @@ function Dashboard({ user }) {
 
 
   const mergedEvents = useMemo(() => {
-    if (!events) return null;
-    return events;
-  }, [events]);
+    if (!events && !historyEvents.length) return null;
+    if (!events) return dedupeOverlaps(historyEvents);
+    if (!historyEvents.length) return events;
+    return dedupeOverlaps([...historyEvents, ...events]);
+  }, [events, historyEvents]);
+
+  const historyOldest = useMemo(() => {
+    if (!mergedEvents || !mergedEvents.length) return 0;
+    let min = Infinity;
+    for (const ev of mergedEvents) {
+      const t = Number(ev.ts) || 0;
+      if (t > 0 && t < min) min = t;
+    }
+    return Number.isFinite(min) ? min : 0;
+  }, [mergedEvents]);
 
   const anomalies = useMemo(
     () => (mergedEvents ? detectAnomalies(mergedEvents, Date.now(), { timetable }) : []),
@@ -241,72 +363,39 @@ function Dashboard({ user }) {
     return () => clearInterval(t);
   }, []);
 
-  // Fast first paint: a small recent slice loads within ~1-2s so the page
-  // shows real content as early as possible; the full snapshot flight
-  // below replaces it a few seconds later.
+  // Older history: serve from the local store immediately; backfill from
+  // Firestore only when the saved sync state says a range is missing
+  // (first run, a skipped month, or an interrupted earlier sync).
   useEffect(() => {
-    if (!user) return;
+    void syncHistory();
+    return () => {
+      historyRunRef.current += 1;
+      historyRunningRef.current = false;
+    };
+  }, [user.uid]);
+
+  // Fast first paint: a small slice of the current month loads within
+  // ~1-2s so the page shows real content as early as possible; the live
+  // listener below replaces it a few seconds later.
+  useEffect(() => {
     let alive = true;
-
-    // --- initial backfill: copy everything older than current month into local DB ---
-    (async () => {
-      try {
-        // First, ensure current-month events are archived to local store
-        const monthStart = startOfMonth();
-        const monthEnd = new Date(monthStart.getTime() + 30 * 24 * 60 * 60 * 1000 - 1).getTime();
-
-        const eventsCol = collection(db, 'users', user.uid, 'events');
-        const thisMonthQ = query(
-          eventsCol,
-          where('ts', '>=', monthStart),
-          where('ts', '<=', monthEnd),
-          orderBy('ts', 'desc'),
-          limit(HISTORY_PAGE)
-        );
-        const thisSnap = await getDocs(thisMonthQ);
-        const thisEvents = thisSnap.docs.map((d) => normalizeEvent(d.data()));
-        if (thisEvents.length) await putLocalEvents(user.uid, thisEvents);
-
-        // Then, copy any already-archived older months that aren't in local DB yet
-        const localIds = await getLocalIds(user.uid);
-        // Query everything older than monthStart
-        const olderQ = query(
-          eventsCol,
-          where('ts', '<', monthStart),
-          orderBy('ts', 'desc'),
-          limit(HISTORY_PAGE * 10) // enough for a first pass
-        );
-        const olderSnap = await getDocs(olderQ);
-        const olderEvents = olderSnap.docs
-          .map((d) => normalizeEvent(d.data()))
-          .filter((ev) => !localIds.has(ev.id));
-        if (olderEvents.length) await putLocalEvents(user.uid, olderEvents);
-      } catch {
-        /* best-effort — if offline or IndexedDB isn't available the app still works */
-      }
-    })();
-
-    // --- live listener: keep only current calendar month in memory (events state) ---
-    // All older events live in IndexedDB and are served from there on later loads.
-    const q = query(
+    const fastQ = query(
       collection(db, 'users', user.uid, 'events'),
-      where('ts', '>=', monthStart),
-      where('ts', '<=', monthEnd),
+      where('ts', '>=', startOfMonth()),
       orderBy('ts', 'desc'),
-      limit(HISTORY_PAGE)
+      limit(1500)
     );
-
-    const unsub = onSnapshot(q, (snap) => {
-      if (!alive) return;
-      const arr = snap.docs.map((d) => normalizeEvent(d.data()));
-      setEvents(dedupeOverlaps(arr));
-    }, (err) => {
-      setDataError(friendlyError(err).message);
-    });
-
+    getDocs(fastQ)
+      .then((small) => {
+        if (!alive) return;
+        const raw = small.docs.map((d) => normalizeEvent(d.data()));
+        void archiveEvents(raw);
+        const fast = dedupeOverlaps(raw);
+        setEvents((full) => (full && full.length >= fast.length ? full : fast));
+      })
+      .catch(() => {});
     return () => {
       alive = false;
-      unsub();
     };
   }, [user.uid]);
 
@@ -314,8 +403,11 @@ function Dashboard({ user }) {
     if (!window.confirm('Delete this timeline entry?')) return;
     try {
       await deleteDoc(doc(db, 'users', user.uid, 'events', eventId));
+      localIdsRef.current.delete(String(eventId));
+      void deleteLocalEvent(user.uid, eventId);
       // Optimistic update
       setEvents((prev) => (prev ? prev.filter((e) => e.id !== eventId) : null));
+      setHistoryEvents((prev) => prev.filter((e) => e.id !== eventId));
     } catch (err) {
       setDataError(friendlyError(err).message);
     }
@@ -336,9 +428,6 @@ function Dashboard({ user }) {
     let delay = 5000;
     let unsub = null;
 
-    const monthStart = startOfMonth();
-    const monthEnd = new Date(monthStart.getTime() + 30 * 24 * 60 * 60 * 1000 - 1).getTime();
-
     const apply = () => {
       const snap = latestSnap.current;
       latestSnap.current = null;
@@ -346,7 +435,9 @@ function Dashboard({ user }) {
       applyTimer.current = 0;
       if (!snap) return;
       lastApply.current = Date.now();
-      const next = dedupeOverlaps(snap.docs.map((d) => normalizeEvent(d.data())));
+      const raw = snap.docs.map((d) => normalizeEvent(d.data()));
+      void archiveEvents(raw);
+      const next = dedupeOverlaps(raw);
       startTransition(() => setEvents(next));
     };
 
@@ -361,10 +452,9 @@ function Dashboard({ user }) {
       unsub = onSnapshot(
         query(
           collection(db, 'users', user.uid, 'events'),
-          where('ts', '>=', monthStart),
-          where('ts', '<=', monthEnd),
+          where('ts', '>=', startOfMonth()),
           orderBy('ts', 'desc'),
-          limit(HISTORY_PAGE)
+          limit(10000)
         ),
         (snap) => {
           delay = 5000;
@@ -449,7 +539,7 @@ function Dashboard({ user }) {
     }
   };
 
-  const skeleton = events === null || pending;
+  const skeleton = (events === null && !historyEvents.length) || pending;
 
   return (
     <div className="app">
@@ -589,10 +679,26 @@ function Dashboard({ user }) {
       )}
 
       <main aria-busy={skeleton ? true : undefined}>
-        {events && events.length > 0 && (
-          <span className="muted">
-            {events.length.toLocaleString()} records
-          </span>
+        {mergedEvents && mergedEvents.length > 0 && (
+          <div className="history-bar">
+            <span className="muted">
+              Showing {mergedEvents.length.toLocaleString()} records
+              {historyOldest ? ` · oldest ${new Date(historyOldest).toLocaleDateString()}` : ''}
+              {historyDone
+                ? ' · older history stored on this device'
+                : historySyncing
+                  ? ' · syncing older history to this device…'
+                  : ' · older history not fully synced yet'}
+            </span>
+            <button
+              className="mini"
+              onClick={resyncHistory}
+              disabled={historySyncing}
+              title="Re-download all older-than-this-month records from your account and store them on this device"
+            >
+              {historySyncing ? 'Syncing…' : historyDone ? 'Re-sync older data' : 'Sync older data'}
+            </button>
+          </div>
         )}
         {Array.from(mounted).map((key) => (
           <div key={key} style={{ display: tab === key ? '' : 'none' }}>
